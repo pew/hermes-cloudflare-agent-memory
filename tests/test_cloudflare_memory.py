@@ -872,7 +872,7 @@ class ProviderContractTests(unittest.TestCase):
     def test_current_hermes_discovers_and_routes_provider(self) -> None:
         plugin_dir = self.home / "plugins" / "cloudflare-agent-memory"
         plugin_dir.mkdir(parents=True)
-        for name in ("__init__.py", "client.py", "plugin.yaml"):
+        for name in ("__init__.py", "client.py", "ledger.py", "plugin.yaml"):
             shutil.copy2(ROOT / name, plugin_dir / name)
 
         from agent.memory_manager import MemoryManager
@@ -899,7 +899,7 @@ class ProviderContractTests(unittest.TestCase):
         self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
         plugin_dir = self.home / "plugins" / "cloudflare-agent-memory"
         plugin_dir.mkdir(parents=True)
-        for name in ("__init__.py", "client.py", "plugin.yaml"):
+        for name in ("__init__.py", "client.py", "ledger.py", "plugin.yaml"):
             shutil.copy2(ROOT / name, plugin_dir / name)
         (self.home / "config.yaml").write_text(
             "memory:\n"
@@ -940,6 +940,32 @@ class ProviderContractTests(unittest.TestCase):
 
             hermes_logging._reset_queued_handlers()
             hermes_logging._logging_initialized = False
+
+
+class SessionDeleteLedgerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ledger_module = _load_provider_module().ledger
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.ledger = self.ledger_module.SessionDeleteLedger(self.home)
+        self.key = ("a" * 64, "hermes-coder-profile", "session-one")
+
+    def test_unreadable_file_keeps_known_pending_deletes(self) -> None:
+        self.ledger.add(self.key)
+        path = self.home / "cloudflare-agent-memory-pending.json"
+
+        for corrupt in (b'{"session_del\xff', b"null", b'{"session_deletes": null}'):
+            with self.subTest(corrupt=corrupt):
+                path.write_bytes(corrupt)
+                self.ledger.refresh()
+                self.assertTrue(self.ledger.is_pending(self.key))
+
+        other = ("a" * 64, "hermes-coder-profile", "session-two")
+        self.assertTrue(self.ledger.add(other))
+        fresh = self.ledger_module.SessionDeleteLedger(self.home)
+        fresh.refresh()
+        self.assertEqual({self.key, other}, fresh.pending())
 
 
 class ProviderLifecycleTests(unittest.TestCase):
@@ -1030,7 +1056,7 @@ class ProviderLifecycleTests(unittest.TestCase):
                 {"role": "user", "content": "question"},
                 {"role": "assistant", "content": "answer"},
             ],
-            self.provider._buffers["session-one"],
+            self.provider._buffers["session-one"].messages,
         )
         self.assertEqual([], self.server.requests)
 
@@ -1088,7 +1114,7 @@ class ProviderLifecycleTests(unittest.TestCase):
         self.provider.sync_turn("question", "answer", session_id="session-one")
 
         self.provider.on_session_end([])
-        self.assertEqual(2, len(self.provider._buffers["session-one"]))
+        self.assertEqual(2, len(self.provider._buffers["session-one"].messages))
         self.provider.on_session_end([])
 
         self.assertEqual(2, len(self.server.requests))
@@ -1239,7 +1265,7 @@ class ProviderLifecycleTests(unittest.TestCase):
         self.provider.sync_turn("undo this", "old answer", session_id="session-one")
 
         with patch.object(
-            self.plugin, "_persist_delete_state", side_effect=OSError("disk full")
+            self.plugin.ledger, "_persist_delete_state", side_effect=OSError("disk full")
         ):
             self.provider.on_session_switch("session-one", rewound=True)
 
@@ -1252,7 +1278,7 @@ class ProviderLifecycleTests(unittest.TestCase):
             {"success": False, "errors": [{"code": 10001, "message": "unavailable"}]},
         )
         with patch.object(
-            self.plugin, "_persist_delete_state", side_effect=OSError("disk full")
+            self.plugin.ledger, "_persist_delete_state", side_effect=OSError("disk full")
         ):
             self.provider.on_session_switch("session-one", rewound=True)
             request_count = len(self.server.requests)
@@ -1266,7 +1292,7 @@ class ProviderLifecycleTests(unittest.TestCase):
         self.assertEqual(request_count, len(self.server.requests))
         self.provider._retry_pending_session_deletes()
         self.assertEqual("DELETE", self.server.requests[-1]["method"])
-        self.assertFalse(self.provider._pending_session_deletes)
+        self.assertFalse(self.provider._ledger.pending())
 
     def test_failed_rewind_delete_retries_before_new_session_ingest(self) -> None:
         self.server.queue(
@@ -1280,16 +1306,16 @@ class ProviderLifecycleTests(unittest.TestCase):
         )
         self.provider.sync_turn("undo this", "old answer", session_id="session-one")
         self.provider.on_session_switch("session-one", rewound=True)
-        self.assertTrue(self.provider._pending_session_deletes)
+        self.assertTrue(self.provider._ledger.pending())
         pending_path = self.home / "cloudflare-agent-memory-pending.json"
         self.assertTrue(pending_path.exists())
         self.assertEqual(0o600, stat.S_IMODE(pending_path.stat().st_mode))
 
         self.provider.sync_turn("replacement", "new answer", session_id="session-one")
 
-        self.assertFalse(self.provider._pending_session_deletes)
+        self.assertFalse(self.provider._ledger.pending())
         self.assertEqual(["DELETE", "DELETE"], [r["method"] for r in self.server.requests])
-        self.assertEqual(2, len(self.provider._buffers["session-one"]))
+        self.assertEqual(2, len(self.provider._buffers["session-one"].messages))
 
     def test_memory_tools_are_blocked_while_rewind_delete_is_pending(self) -> None:
         self.server.queue(
@@ -1320,7 +1346,7 @@ class ProviderLifecycleTests(unittest.TestCase):
             self.provider._profile,
             "older-session",
         )
-        self.provider._update_pending_delete(add=pending)
+        self.provider._ledger.add(pending)
 
         result = json.loads(
             self.provider.handle_tool_call(
@@ -1333,8 +1359,7 @@ class ProviderLifecycleTests(unittest.TestCase):
 
     def test_cli_profile_reads_are_blocked_by_pending_curated_delete(self) -> None:
         self.provider._profile = self.provider._curated_profile
-        self.provider._update_pending_delete(
-            add=(
+        self.provider._ledger.add((
                 self.provider._client.destination_id,
                 self.provider._curated_profile,
                 "hermes-memory-old-entry",
@@ -1372,7 +1397,7 @@ class ProviderLifecycleTests(unittest.TestCase):
 
         self.provider.on_session_switch("session-one", rewound=True)
 
-        self.assertFalse(self.provider._pending_session_deletes)
+        self.assertFalse(self.provider._ledger.pending())
         self.assertEqual(["DELETE", "GET"], [r["method"] for r in self.server.requests])
 
     def test_pending_delete_is_not_replayed_into_new_destination(self) -> None:
@@ -1405,7 +1430,7 @@ class ProviderLifecycleTests(unittest.TestCase):
             self.provider._profile,
             "session-one",
         )
-        self.provider._update_pending_delete(add=first)
+        self.provider._ledger.add(first)
         other = self.plugin.CloudflareAgentMemoryProvider()
         other.initialize(
             "session-two",
@@ -1421,7 +1446,7 @@ class ProviderLifecycleTests(unittest.TestCase):
             "session-two",
         )
 
-        other._update_pending_delete(add=second)
+        other._ledger.add(second)
 
         rows = json.loads(
             (self.home / "cloudflare-agent-memory-pending.json").read_text()
@@ -1471,7 +1496,7 @@ class ProviderLifecycleTests(unittest.TestCase):
             other._curated_profile,
             session_id,
         )
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
         self._write_entries("memory", [content])
         self.server.queue(
             200,
@@ -1491,8 +1516,8 @@ class ProviderLifecycleTests(unittest.TestCase):
         self.provider._retry_pending_session_deletes()
 
         self.assertEqual(["GET"], [request["method"] for request in self.server.requests])
-        self.provider._refresh_delete_state()
-        self.assertNotIn(key, self.provider._pending_session_deletes)
+        self.provider._ledger.refresh()
+        self.assertNotIn(key, self.provider._ledger.pending())
         other.shutdown()
 
     def test_shutdown_flush_is_bounded(self) -> None:
@@ -1526,8 +1551,7 @@ class ProviderLifecycleTests(unittest.TestCase):
 
         self.provider._client = BlockedDeleteClient()
         self.provider._shutdown_timeout = 0.05
-        self.provider._update_pending_delete(
-            add=(
+        self.provider._ledger.add((
                 self.provider._client.destination_id,
                 self.provider._profile,
                 "session-one",
@@ -1721,12 +1745,12 @@ class ProviderLifecycleTests(unittest.TestCase):
 
         self.provider.on_memory_write("remove", "memory", "Uses Vim")
         self._wait_for_writes()
-        self.assertTrue(self.provider._pending_session_deletes)
+        self.assertTrue(self.provider._ledger.pending())
 
         self.provider.on_session_end([])
         self._wait_for_writes()
 
-        self.assertFalse(self.provider._pending_session_deletes)
+        self.assertFalse(self.provider._ledger.pending())
         self.assertEqual(["DELETE", "DELETE"], [r["method"] for r in self.server.requests])
 
     def test_failed_curated_remember_is_not_replayed_after_local_removal(self) -> None:
@@ -1740,8 +1764,8 @@ class ProviderLifecycleTests(unittest.TestCase):
                 self.remember_calls = 0
                 self.delete_calls = 0
 
-            def list_memories(self, profile: str, **kwargs: object) -> dict:
-                return {"result": [], "result_info": {"cursor": ""}}
+            def iter_memories(self, profile: str, **kwargs: object):
+                return iter(())
 
             def remember(self, profile: str, content: str, session_id: str) -> None:
                 self.remember_calls += 1
@@ -1807,11 +1831,8 @@ class ProviderLifecycleTests(unittest.TestCase):
                     release_delete.wait(2)
                     raise self_error("temporary delete failure", status=500)
 
-            def list_memories(self, profile: str, **kwargs: object) -> dict:
-                return {
-                    "result": [{"id": "still-present"}],
-                    "result_info": {"cursor": ""},
-                }
+            def iter_memories(self, profile: str, **kwargs: object):
+                return iter([{"id": "still-present"}])
 
             def remember(self, profile: str, content: str, session_id: str) -> None:
                 self.remember_calls += 1
@@ -1840,17 +1861,16 @@ class ProviderLifecycleTests(unittest.TestCase):
 
         self.assertEqual(1, client.delete_calls)
         self.assertEqual(0, client.remember_calls)
-        self.assertFalse(self.provider._pending_session_deletes)
+        self.assertFalse(self.provider._ledger.pending())
 
     def test_curated_readd_requires_persisted_delete_cancellation(self) -> None:
         content = "Keep the current preference"
         self._write_entries("memory", [content])
         session_id = self.plugin.curated_session_id("memory", content)
-        self.provider._update_pending_delete(
-            add=(self.provider._client.destination_id, self.provider._curated_profile, session_id)
+        self.provider._ledger.add((self.provider._client.destination_id, self.provider._curated_profile, session_id)
         )
 
-        with patch.object(self.plugin, "_persist_delete_state", side_effect=OSError("disk full")):
+        with patch.object(self.plugin.ledger, "_persist_delete_state", side_effect=OSError("disk full")):
             with self.assertRaises(self.plugin.CloudflareMemoryError):
                 self.provider._reconcile_curated_entry(
                     self.provider._curated_profile, "memory", content
@@ -1863,15 +1883,15 @@ class ProviderLifecycleTests(unittest.TestCase):
         self._write_entries("memory", [content])
         session_id = self.plugin.curated_session_id("memory", content)
         key = (self.provider._client.destination_id, self.provider._curated_profile, session_id)
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
 
-        with patch.object(self.plugin, "_persist_delete_state", side_effect=OSError("disk full")):
+        with patch.object(self.plugin.ledger, "_persist_delete_state", side_effect=OSError("disk full")):
             self.provider._retry_pending_session_deletes()
-            self.assertIn(key, self.provider._pending_session_deletes)
+            self.assertIn(key, self.provider._ledger.pending())
             self.assertEqual([], self.server.requests)
         self.provider._retry_pending_session_deletes()
 
-        self.assertNotIn(key, self.provider._pending_session_deletes)
+        self.assertNotIn(key, self.provider._ledger.pending())
         self.assertEqual([], self.server.requests)
 
     def test_pending_curated_delete_preserves_an_unreadable_source(self) -> None:
@@ -1882,12 +1902,65 @@ class ProviderLifecycleTests(unittest.TestCase):
             self.provider._curated_profile,
             "hermes-memory-old-entry",
         )
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
 
         self.provider._retry_pending_session_deletes()
 
-        self.assertIn(key, self.provider._pending_session_deletes)
+        self.assertIn(key, self.provider._ledger.pending())
         self.assertEqual([], self.server.requests)
+
+    def test_rejected_curated_readd_still_cancels_pending_delete(self) -> None:
+        content = " ".join(["note"] * (MAX_MESSAGE_BYTES // 5 + 1))
+        self._write_entries("memory", [content])
+        key = (
+            self.provider._client.destination_id,
+            self.provider._curated_profile,
+            self.plugin.curated_session_id("memory", content),
+        )
+        self.provider._ledger.add(key)
+
+        stored = self.provider._reconcile_curated_entry(
+            self.provider._curated_profile, "memory", content
+        )
+
+        self.assertFalse(stored)
+        self.assertFalse(self.provider._ledger.is_pending(key))
+        self.assertEqual([], self.server.requests)
+
+    def test_reinitialize_keeps_deletes_that_could_not_be_persisted(self) -> None:
+        key = (self.provider._client.destination_id, self.provider._profile, "session-one")
+        with patch.object(
+            self.plugin.ledger, "_persist_delete_state", side_effect=OSError("disk full")
+        ):
+            self.provider._ledger.add(key)
+
+        self.provider.initialize(
+            "session-one",
+            hermes_home=str(self.home),
+            agent_identity="coder",
+            platform="telegram",
+            user_id="42",
+            agent_context="primary",
+        )
+        self.provider._client = self.plugin.CloudflareMemoryClient(
+            "account", "namespace", "fixture", api_base=self.server.api_base
+        )
+
+        self.assertTrue(self.provider._ledger.is_pending(key))
+
+    def test_oversized_curated_entry_is_rejected_without_retry(self) -> None:
+        content = " ".join(["note"] * (MAX_MESSAGE_BYTES // 5 + 1))
+        self._write_entries("memory", [content])
+
+        self.provider.on_memory_write("add", "memory", content)
+        self._wait_for_writes()
+        self.provider.on_session_end([])
+        self._wait_for_writes()
+
+        self.assertEqual(
+            [], [r for r in self.server.requests if r["method"] == "POST"]
+        )
+        self.assertEqual(0, len(self.provider._failed_curated_operations))
 
     def test_ambiguous_curated_diff_never_deletes(self) -> None:
         self._rebuild_provider(memory_entries=["Fact one", "Fact two"])
@@ -2275,15 +2348,15 @@ class MigrationTests(unittest.TestCase):
             operation["profile"],
             operation["session_id"],
         )
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
 
         stats = self.migration.apply_migration(
             self.provider, [operation], self.home / "re-added-remember-report.jsonl"
         )
 
         self.assertEqual(1, stats.applied)
-        self.provider._refresh_delete_state()
-        self.assertNotIn(key, self.provider._pending_session_deletes)
+        self.provider._ledger.refresh()
+        self.assertNotIn(key, self.provider._ledger.pending())
 
     def test_manifest_failure_is_reported_as_failed_migration(self) -> None:
         operation = self.migration.plan_migration(self.provider, None)[0][0]
@@ -2310,18 +2383,18 @@ class MigrationTests(unittest.TestCase):
             "messages": None,
         }
         key = (self.provider._client.destination_id, operation["profile"], session_id)
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
         report = self.home / "delete-state-failed-report.jsonl"
 
-        with patch.object(self.plugin, "_persist_delete_state", side_effect=OSError("fixture")):
+        with patch.object(self.plugin.ledger, "_persist_delete_state", side_effect=OSError("fixture")):
             stats = self.migration.apply_migration(self.provider, [operation], report)
 
         self.assertEqual(["DELETE"], [request["method"] for request in self.server.requests])
         self.assertEqual(0, stats.applied)
         self.assertEqual(1, stats.failed)
         self.assertEqual("failed", json.loads(report.read_text().splitlines()[-1])["status"])
-        self.provider._refresh_delete_state()
-        self.assertIn(key, self.provider._pending_session_deletes)
+        self.provider._ledger.refresh()
+        self.assertIn(key, self.provider._ledger.pending())
 
     def test_curated_delete_manifest_failure_is_reported_as_failed_migration(self) -> None:
         content = "Removed fact"
@@ -2581,7 +2654,7 @@ class MigrationTests(unittest.TestCase):
             operation["profile"],
             operation["session_id"],
         )
-        self.provider._update_pending_delete(add=key)
+        self.provider._ledger.add(key)
         self.server.queue(
             500,
             {
@@ -2598,8 +2671,8 @@ class MigrationTests(unittest.TestCase):
 
         self.assertEqual(1, stats.failed)
         self.assertEqual(["DELETE"], [request["method"] for request in self.server.requests])
-        self.provider._refresh_delete_state()
-        self.assertIn(key, self.provider._pending_session_deletes)
+        self.provider._ledger.refresh()
+        self.assertIn(key, self.provider._ledger.pending())
 
     def test_report_is_validated_before_remote_writes(self) -> None:
         operation = self.migration.plan_migration(self.provider, None)[0][0]
@@ -2776,7 +2849,7 @@ class ProviderCliTests(unittest.TestCase):
             self.provider._profile,
             "pending-session",
         )
-        self.provider._update_pending_delete(add=pending)
+        self.provider._ledger.add(pending)
         self.server.queue(
             200,
             {
@@ -3070,7 +3143,14 @@ class ProviderCliTests(unittest.TestCase):
     def test_current_hermes_discovers_cli_command_without_loading_provider_first(self) -> None:
         plugin_dir = self.home / "plugins" / "cloudflare-agent-memory"
         plugin_dir.mkdir(parents=True)
-        for name in ("__init__.py", "client.py", "migration.py", "cli.py", "plugin.yaml"):
+        for name in (
+            "__init__.py",
+            "client.py",
+            "ledger.py",
+            "migration.py",
+            "cli.py",
+            "plugin.yaml",
+        ):
             shutil.copy2(ROOT / name, plugin_dir / name)
         (self.home / "config.yaml").write_text(
             "memory:\n  provider: cloudflare-agent-memory\n", encoding="utf-8"

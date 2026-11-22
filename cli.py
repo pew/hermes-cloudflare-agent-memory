@@ -37,24 +37,9 @@ def _load_provider() -> Any:
 
 
 def _memory_count(provider: CloudflareAgentMemoryProvider) -> int:
-    count = 0
-    cursor = ""
-    seen_cursors = set()
-    while True:
-        try:
-            page = provider._client.list_memories(provider._profile, cursor=cursor)
-        except CloudflareMemoryError as exc:
-            if exc.status == 404:
-                provider._client.get_namespace()
-                return 0
-            raise
-        count += len(page.get("result") or [])
-        cursor = str((page.get("result_info") or {}).get("cursor") or "")
-        if not cursor:
-            return count
-        if cursor in seen_cursors:
-            raise ValueError("memory list returned a repeated cursor")
-        seen_cursors.add(cursor)
+    return sum(
+        1 for _ in provider._client.iter_memories(provider._profile, missing_ok=True)
+    )
 
 
 def _export_memories(
@@ -97,34 +82,21 @@ def _export_memories(
                 }
             )
             for profile in profiles:
-                cursor = ""
-                seen_cursors = set()
-                while True:
-                    page = provider._client.list_memories(profile, cursor=cursor)
-                    memories = page.get("result")
-                    if not isinstance(memories, list):
-                        raise ValueError("invalid memory list response")
-                    for item in memories:
-                        memory_id = item.get("id") if isinstance(item, dict) else None
-                        if not isinstance(memory_id, str) or not memory_id:
-                            raise ValueError("memory list entry has no ID")
-                        memory = provider._client.get_memory(profile, memory_id)
-                        if not memory:
-                            raise ValueError(f"memory is empty: {memory_id}")
-                        if memory.get("id") != memory_id:
-                            raise ValueError(
-                                f"memory response ID does not match: {memory_id}"
-                            )
-                        if not isinstance(memory.get("content"), str):
-                            raise ValueError(f"memory response has no full content: {memory_id}")
-                        write({"profile": profile, "memory": memory})
-                        count += 1
-                    cursor = str((page.get("result_info") or {}).get("cursor") or "")
-                    if not cursor:
-                        break
-                    if cursor in seen_cursors:
-                        raise ValueError("memory list returned a repeated cursor")
-                    seen_cursors.add(cursor)
+                for item in provider._client.iter_memories(profile):
+                    memory_id = item.get("id") if isinstance(item, dict) else None
+                    if not isinstance(memory_id, str) or not memory_id:
+                        raise ValueError("memory list entry has no ID")
+                    memory = provider._client.get_memory(profile, memory_id)
+                    if not memory:
+                        raise ValueError(f"memory is empty: {memory_id}")
+                    if memory.get("id") != memory_id:
+                        raise ValueError(
+                            f"memory response ID does not match: {memory_id}"
+                        )
+                    if not isinstance(memory.get("content"), str):
+                        raise ValueError(f"memory response has no full content: {memory_id}")
+                    write({"profile": profile, "memory": memory})
+                    count += 1
             stream.flush()
             os.fsync(stream.fileno())
         try:

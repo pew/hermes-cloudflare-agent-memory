@@ -45,10 +45,10 @@ Hermes writes non-secrets to `$HERMES_HOME/cloudflare-agent-memory.json` and the
 
 Hermes receives four model-visible tools:
 
-- `cloudflare_memory_recall` — recall curated and current runtime facts;
+- `cloudflare_memory_recall` — recall facts from the caller's own profile;
 - `cloudflare_memory_remember` — save one durable, non-secret fact;
 - `cloudflare_memory_forget` — delete one exact recalled memory ID;
-- `cloudflare_memory_summary` — inspect curated and current runtime summaries.
+- `cloudflare_memory_summary` — summarize the caller's own profile.
 
 Setup sets `memory.memory_enabled` and `memory.user_profile_enabled` to `false`.
 This removes Hermes' built-in `memory` tool, including its local character

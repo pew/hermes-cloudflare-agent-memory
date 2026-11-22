@@ -10,18 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from agent.memory_manager import sanitize_context
-from agent.redact import redact_sensitive_text
-from tools.threat_patterns import scan_for_threats
-
 from .client import (
     MAX_INGEST_MESSAGES,
-    MAX_MESSAGE_BYTES,
     CloudflareMemoryError,
     batched,
     normalize_session_id,
     split_message,
-    utf8_size,
 )
 
 if TYPE_CHECKING:
@@ -105,31 +99,26 @@ def _curated_operations(
     provider: CloudflareAgentMemoryProvider, stats: MigrationStats
 ) -> list[dict]:
     from . import (
+        DurableTextRejected,
         _load_curated_manifest,
         curated_session_id,
-        derived_profile_name,
+        curated_source_hash,
+        durable_text,
     )
 
     entries_by_target = provider._read_curated_entries()
-    profile = derived_profile_name(provider._agent_identity, "cli", "", "cloudflare-memory-cli")
+    profile = provider._curated_profile
     operations = []
     desired_sessions = set()
     for target, entries in entries_by_target.items():
         for content in sorted(entries):
-            source_hash = _source_hash("curated", target, content)
+            source_hash = curated_source_hash(target, content)
             desired_sessions.add(curated_session_id(target, content))
-            if scan_for_threats(content, scope="strict"):
+            try:
+                redacted = durable_text(content)
+            except DurableTextRejected as exc:
                 stats.skipped += 1
-                _reject(stats, source_hash, "remember", "threat_detected")
-                continue
-            redacted = redact_sensitive_text(content, force=True).strip()
-            if not redacted:
-                stats.skipped += 1
-                _reject(stats, source_hash, "remember", "empty_after_redaction")
-                continue
-            if utf8_size(redacted) > MAX_MESSAGE_BYTES:
-                stats.skipped += 1
-                _reject(stats, source_hash, "remember", "content_too_large")
+                _reject(stats, source_hash, "remember", exc.reason)
                 continue
             operations.append(
                 {
@@ -171,7 +160,7 @@ def _session_operations(
     sessions_jsonl: Path,
     stats: MigrationStats,
 ) -> list[dict]:
-    from . import derived_profile_name
+    from . import conversation_text, derived_profile_name
 
     operations = []
     try:
@@ -215,8 +204,7 @@ def _session_operations(
                     role = message.get("role")
                     if role not in {"user", "assistant"}:
                         continue
-                    content = sanitize_context(_content_text(message.get("content")))
-                    content = redact_sensitive_text(content, force=True).strip()
+                    content = conversation_text(_content_text(message.get("content")))
                     if not content:
                         continue
                     messages.extend(
@@ -311,34 +299,6 @@ def _report_record(
     }
 
 
-def _ingest_operation(
-    provider: CloudflareAgentMemoryProvider, operation: dict
-) -> None:
-    with provider._remote_session_lock:
-        with provider._cross_process_remote_lock():
-            provider._refresh_delete_state()
-            key = (
-                provider._client.destination_id,
-                operation["profile"],
-                operation["session_id"],
-            )
-            with provider._pending_delete_lock:
-                delete_pending = key in provider._pending_session_deletes
-            if delete_pending and not provider._delete_session_or_defer_locked(
-                operation["profile"],
-                operation["session_id"],
-                require_pending=True,
-            ):
-                raise CloudflareMemoryError(
-                    "pending rewind deletion could not be completed"
-                )
-            provider._client.ingest(
-                operation["profile"],
-                operation["messages"],
-                operation["session_id"],
-            )
-
-
 def apply_migration(
     provider: CloudflareAgentMemoryProvider,
     operations: list[dict],
@@ -346,8 +306,6 @@ def apply_migration(
     *,
     rejections: list[dict[str, str]] | None = None,
 ) -> MigrationStats:
-    from . import _update_curated_manifest, curated_session_id
-
     if not provider._client:
         raise ValueError("Cloudflare Agent Memory is not configured")
     stats = MigrationStats(planned=len(operations))
@@ -393,66 +351,31 @@ def apply_migration(
             continue
         try:
             if kind == "remember":
-                with provider._remote_session_lock, provider._cross_process_remote_lock():
-                    provider._refresh_delete_state()
-                    pending_key = (
-                        provider._client.destination_id,
-                        operation["profile"],
-                        operation["session_id"],
-                    )
-                    if pending_key in provider._pending_session_deletes:
-                        provider._update_pending_delete(remove=pending_key)
-                        provider._refresh_delete_state()
-                        if pending_key in provider._pending_session_deletes:
-                            raise CloudflareMemoryError("curated deletion cancellation could not be persisted")
-                    exists = provider._session_has_memories(
-                        operation["profile"], operation["session_id"]
-                    )
-                    if not exists:
-                        provider._client.remember(
-                            operation["profile"],
-                            operation["content"],
-                            operation["session_id"],
-                        )
-                    _update_curated_manifest(
-                        provider._hermes_home,
-                        add=(
-                            provider._client.destination_id,
-                            operation["profile"],
-                            operation["target"],
-                            operation["source_hash"],
-                            operation["session_id"],
-                        ),
-                    )
-                    if exists:
-                        status = "skipped"
-                        stats.skipped += 1
-                    else:
-                        status = "applied"
-                        stats.applied += 1
+                done = provider.store_curated_session(
+                    operation["profile"],
+                    operation["target"],
+                    operation["session_id"],
+                    operation["source_hash"],
+                    operation["content"],
+                )
             elif kind == "delete":
-                with provider._remote_session_lock, provider._cross_process_remote_lock():
-                    current_entries = provider._read_curated_entries()[operation["target"]]
-                    if any(
-                        curated_session_id(operation["target"], content) == operation["session_id"]
-                        for content in current_entries
-                    ):
-                        status = "skipped"
-                        stats.skipped += 1
-                    else:
-                        if not provider._delete_session_or_defer_locked(
-                            operation["profile"], operation["session_id"], require_pending=False
-                        ):
-                            raise CloudflareMemoryError("curated session deletion could not be completed")
-                        status = "applied"
-                        stats.applied += 1
+                done = provider.delete_stale_curated_session(
+                    operation["profile"], operation["session_id"]
+                )
             elif kind == "ingest":
-                _ingest_operation(provider, operation)
-                status = "applied"
-                stats.applied += 1
+                provider.ingest_migrated_session(
+                    operation["profile"], operation["session_id"], operation["messages"]
+                )
+                done = True
                 stats.messages += len(operation.get("messages") or [])
             else:
                 raise ValueError("unknown migration operation")
+            if done:
+                status = "applied"
+                stats.applied += 1
+            else:
+                status = "skipped"
+                stats.skipped += 1
         except (CloudflareMemoryError, OSError, ValueError) as exc:
             stats.failed += 1
             if kind == "ingest":

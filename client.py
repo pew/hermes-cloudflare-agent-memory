@@ -7,6 +7,7 @@ import http.client
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from urllib.parse import quote, urlencode
 
 MAX_INGEST_MESSAGES = 500
@@ -281,6 +282,34 @@ class CloudflareMemoryClient:
         if not isinstance(result["result"], list):
             raise CloudflareMemoryError("invalid memory list response")
         return result
+
+    def profile_absent(self, exc: CloudflareMemoryError) -> bool:
+        """True when a 404 only means the profile holds nothing yet: the namespace must answer."""
+        if exc.status != 404:
+            return False
+        self.get_namespace()
+        return True
+
+    def iter_memories(
+        self, profile: str, *, session_id: str = "", missing_ok: bool = False
+    ) -> Iterator[object]:
+        """Yield every listed memory of a profile; ``missing_ok`` reads an absent profile as empty."""
+        cursor = ""
+        seen_cursors = set()
+        while True:
+            try:
+                page = self.list_memories(profile, session_id=session_id, cursor=cursor)
+            except CloudflareMemoryError as exc:
+                if missing_ok and self.profile_absent(exc):
+                    return
+                raise
+            yield from page["result"]
+            cursor = (page.get("result_info") or {}).get("cursor") or ""
+            if not cursor:
+                return
+            if cursor in seen_cursors:
+                raise CloudflareMemoryError("memory list returned a repeated cursor")
+            seen_cursors.add(cursor)
 
     def get_memory(self, profile: str, memory_id: str) -> dict:
         self._validate_profile(profile)

@@ -6,7 +6,7 @@ This repository is a standalone Hermes memory-provider plugin. Keep it installab
 
 - Provider and manifest name: `cloudflare-agent-memory`.
 - Runtime: Python standard library plus modules supplied by Hermes; add no runtime dependency or Worker proxy.
-- Current compatibility baseline: Hermes 0.20.5 at commit `a588685fb957a0c55de84d5bfba69ff44ebfb31b`.
+- Current compatibility baseline: Hermes 0.20.5 at commit `a588685fb957a0c55de84d5bfba69ff44ebfb31b`; last verified against Hermes 0.23.3 at commit `caafe5389ae585ef77387a962aee05b1bcf17029`.
 - Cloudflare API contract: HTTP V4 under `/accounts/{account}/agent-memory/namespaces/{namespace}`.
 - Preserve deterministic profile isolation. Model/tool arguments must never select an account, namespace, profile, platform user, or session owner.
 - Send only redacted user/assistant text and strictly scanned/redacted curated memory. Never send system prompts, tools, terminal output, files, tokens, or raw user IDs.
@@ -18,9 +18,10 @@ This repository is a standalone Hermes memory-provider plugin. Keep it installab
 
 ## Source map
 
-- `client.py`: HTTP transport, V4 envelope handling, limits, encoding, pagination primitives.
-- `__init__.py`: provider lifecycle, identity, tools, checkpoint buffers, and legacy curated-memory mirror compatibility.
-- `migration.py`: pure planning and explicit apply/reporting.
+- `client.py`: HTTP transport, V4 envelope handling, limits, encoding, memory listing across pages, and the absent-profile rule.
+- `ledger.py`: content-free pending session deletes and rewind generations, shared across processes through one file.
+- `__init__.py`: provider lifecycle, identity, tools, outbound text preparation, checkpoint buffers, remote session changes for the curated mirror and migration, and legacy curated-memory mirror compatibility.
+- `migration.py`: pure planning and audit reporting; apply changes remote state only through the provider.
 - `cli.py`: lightweight active-provider `status`, `migrate`, and `export` registration. It must remain importable before Hermes loads the provider package.
 - `tests/test_cloudflare_memory.py`: standard-library HTTP double and all contract tests.
 - `docs/superpowers/`: approved design and implementation plan.
@@ -33,7 +34,7 @@ Run Python through `uv`. Test against a current Hermes source checkout:
 HERMES_SOURCE=/path/to/hermes-agent
 PYTHONPATH="$HERMES_SOURCE:$PWD" \
   uv run --project "$HERMES_SOURCE" python -m unittest discover -s tests -v
-uv run python -m compileall -q __init__.py client.py migration.py cli.py
+uv run python -m compileall -q __init__.py client.py ledger.py migration.py cli.py
 ```
 
 For behavior changes, add the narrowest failing `unittest` first, run it red, implement the minimal fix, then run the full suite. Use a disposable Hermes home and namespace for installation/live checks; never log credentials or delete operator data.

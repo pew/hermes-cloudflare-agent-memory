@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -11,6 +12,8 @@ import queue
 import re
 import threading
 import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,17 +27,19 @@ from utils import atomic_json_write
 
 from .client import (
     MAX_INGEST_MESSAGES,
+    MAX_MESSAGE_BYTES,
     MAX_NAMESPACE_CHARS,
     CloudflareMemoryClient,
     CloudflareMemoryError,
     split_message,
     normalize_session_id,
+    utf8_size,
 )
+from .ledger import SessionDeleteLedger
 
 PROVIDER_NAME = "cloudflare-agent-memory"
 TOKEN_ENV = "CLOUDFLARE_AGENT_MEMORY_API_TOKEN"
 CONFIG_FILENAME = "cloudflare-agent-memory.json"
-PENDING_FILENAME = "cloudflare-agent-memory-pending.json"
 CURATED_STATE_FILENAME = "cloudflare-agent-memory-curated.json"
 REMOTE_LOCK_FILENAME = "cloudflare-agent-memory-remote"
 _WRITE_STOP = object()
@@ -86,66 +91,42 @@ def _load_config(hermes_home: str | Path) -> dict[str, str]:
     }
 
 
-def _load_delete_state(
-    hermes_home: str | Path,
-) -> dict[tuple[str, str, str], tuple[int, bool]]:
-    path = Path(hermes_home) / PENDING_FILENAME
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    rows = value.get("session_deletes", []) if isinstance(value, dict) else []
-    state = {}
-    for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict):
-            continue
-        destination_id = str(row.get("destination_id") or "")
-        profile = str(row.get("profile") or "")
-        session_id = str(row.get("session_id") or "")
-        generation_value = row.get("generation", 0)
-        generation = (
-            generation_value
-            if isinstance(generation_value, int) and not isinstance(generation_value, bool)
-            else 0
-        )
-        pending_value = row.get("pending", True)
-        pending = pending_value if isinstance(pending_value, bool) else True
-        if (
-            len(destination_id) == 64
-            and all(char in "0123456789abcdef" for char in destination_id)
-            and profile
-            and len(profile) <= 100
-            and session_id
-            and len(session_id) <= 64
-            and generation >= 0
-        ):
-            if pending or generation:
-                state[(destination_id, profile, session_id)] = (generation, pending)
-    return state
+def conversation_text(raw: object) -> str:
+    """Prepare conversation text for sending: strip injected context, redact secrets."""
+    return redact_sensitive_text(sanitize_context(str(raw or "")), force=True).strip()
 
 
-def _persist_delete_state(
-    path: Path, state: dict[tuple[str, str, str], tuple[int, bool]]
-) -> None:
-    rows = []
-    for (destination_id, profile, session_id), (generation, pending) in sorted(
-        state.items()
-    ):
-        row = {
-            "destination_id": destination_id,
-            "profile": profile,
-            "session_id": session_id,
-            "pending": pending,
-        }
-        if generation:
-            row["generation"] = generation
-        rows.append(row)
-    atomic_json_write(
-        path,
-        {"session_deletes": rows},
-        mode=0o600,
-        sort_keys=True,
-    )
+class DurableTextRejected(ValueError):
+    MESSAGES = {
+        "threat_detected": "content blocked by strict threat scan",
+        "empty_after_redaction": "content is empty after redaction",
+        "content_too_large": f"content must be at most {MAX_MESSAGE_BYTES} UTF-8 bytes",
+    }
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(self.MESSAGES[reason])
+        self.reason = reason
+
+
+def durable_text(content: str) -> str:
+    """Prepare durable memory for sending: strict threat scan, redact secrets, size limit."""
+    if scan_for_threats(content, scope="strict"):
+        raise DurableTextRejected("threat_detected")
+    text = redact_sensitive_text(content, force=True).strip()
+    if not text:
+        raise DurableTextRejected("empty_after_redaction")
+    if utf8_size(text) > MAX_MESSAGE_BYTES:
+        raise DurableTextRejected("content_too_large")
+    return text
+
+
+@dataclass
+class _SessionBuffer:
+    """Unsent conversation messages of one session, for one profile and rewind generation."""
+
+    profile: str
+    generation: int
+    messages: list[dict[str, str]] = field(default_factory=list)
 
 
 def curated_source_hash(target: str, content: str) -> str:
@@ -230,7 +211,7 @@ def _update_curated_manifest(
 
 RECALL_SCHEMA = {
     "name": "cloudflare_memory_recall",
-    "description": "Recall relevant curated and runtime facts from Cloudflare memory.",
+    "description": "Recall relevant facts from the caller's own Cloudflare memory profile.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -274,7 +255,7 @@ FORGET_SCHEMA = {
 
 SUMMARY_SCHEMA = {
     "name": "cloudflare_memory_summary",
-    "description": "Summarize curated and runtime Cloudflare memory.",
+    "description": "Summarize the caller's own Cloudflare memory profile.",
     "parameters": {
         "type": "object",
         "properties": {},
@@ -295,9 +276,7 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         self._write_enabled = True
         self._client: CloudflareMemoryClient | None = None
         self._recalled_memory_profiles: dict[str, tuple[str, str]] = {}
-        self._buffers: dict[str, list[dict[str, str]]] = {}
-        self._buffer_profiles: dict[str, str] = {}
-        self._buffer_generations: dict[str, int] = {}
+        self._buffers: dict[str, _SessionBuffer] = {}
         self._buffer_lock = threading.Lock()
         self._remote_session_lock = threading.RLock()
         self._curated_snapshot: dict[str, set[str]] = {"memory": set(), "user": set()}
@@ -306,10 +285,7 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         self._write_worker: threading.Thread | None = None
         self._failed_curated_operations: set[tuple] = set()
         self._failed_curated_lock = threading.Lock()
-        self._pending_session_deletes: set[tuple[str, str, str]] = set()
-        self._session_generations: dict[tuple[str, str, str], int] = {}
-        self._unsaved_delete_state: dict[tuple[str, str, str], tuple[int, bool]] = {}
-        self._pending_delete_lock = threading.Lock()
+        self._ledger = SessionDeleteLedger("")
         self._shutdown_timeout = 5.0
 
     @property
@@ -469,7 +445,9 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             self._curated_snapshot = self._read_curated_entries()
         except ValueError:
             logger.warning("Cloudflare curated-memory source is unreadable; mirror paused")
-        self._refresh_delete_state()
+        if self._ledger.home != Path(self._hermes_home):
+            self._ledger = SessionDeleteLedger(self._hermes_home)
+        self._ledger.refresh()
         if self._write_enabled and self._client:
             self._start_write_worker()
 
@@ -492,27 +470,12 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
     def _cross_process_remote_lock(self):
         return MemoryStore._file_lock(Path(self._hermes_home) / REMOTE_LOCK_FILENAME)
 
-    def _set_delete_state_cache(
-        self, state: dict[tuple[str, str, str], tuple[int, bool]]
-    ) -> None:
-        self._pending_session_deletes = {
-            key for key, (_generation, pending) in state.items() if pending
-        }
-        self._session_generations = {
-            key: generation
-            for key, (generation, _pending) in state.items()
-            if generation
-        }
-
-    def _refresh_delete_state(self) -> None:
-        with self._pending_delete_lock:
-            self._set_delete_state_cache(self._delete_state_with_unsaved())
-
-    def _delete_state_with_unsaved(self) -> dict[tuple[str, str, str], tuple[int, bool]]:
-        state = _load_delete_state(self._hermes_home)
-        for key, (generation, pending) in self._unsaved_delete_state.items():
-            state[key] = (max(generation, state.get(key, (0, False))[0]), pending)
-        return state
+    @contextlib.contextmanager
+    def _exclusive_remote(self) -> Iterator[None]:
+        """Hold remote session changes exclusively, in and across processes, on fresh ledger state."""
+        with self._remote_session_lock, self._cross_process_remote_lock():
+            self._ledger.refresh()
+            yield
 
     def sync_turn(
         self,
@@ -528,36 +491,30 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         destination = normalize_session_id(session_id or self._session_id)
         with self._remote_session_lock:
             self._retry_pending_session_deletes()
-            with self._cross_process_remote_lock():
-                self._refresh_delete_state()
+            with self._exclusive_remote():
                 profile = derived_profile_name(
                     self._agent_identity,
                     self._platform,
                     self._user_id,
                     destination,
                 )
-                key = (self._client.destination_id, profile, destination)
-                with self._pending_delete_lock:
-                    if key in self._pending_session_deletes:
-                        return
-                    generation = self._session_generations.get(key, 0)
+                key = self._session_key(profile, destination)
+                if self._ledger.is_pending(key):
+                    return
+                generation = self._ledger.generation(key)
                 captured: list[dict[str, str]] = []
                 for role, raw in (("user", user_content), ("assistant", assistant_content)):
-                    clean = redact_sensitive_text(
-                        sanitize_context(str(raw or "")), force=True
-                    ).strip()
+                    clean = conversation_text(raw)
                     if clean:
                         captured.extend(split_message(role, clean))
                 if not captured:
                     return
                 with self._buffer_lock:
-                    if self._buffer_generations.get(destination, generation) != generation:
-                        self._buffers.pop(destination, None)
-                        self._buffer_profiles.pop(destination, None)
-                    self._buffers.setdefault(destination, []).extend(captured)
-                    self._buffer_profiles.setdefault(destination, profile)
-                    self._buffer_generations[destination] = generation
-                    should_flush = len(self._buffers[destination]) >= MAX_INGEST_MESSAGES
+                    buffer = self._buffers.get(destination)
+                    if buffer is None or buffer.generation != generation:
+                        buffer = self._buffers[destination] = _SessionBuffer(profile, generation)
+                    buffer.messages.extend(captured)
+                    should_flush = len(buffer.messages) >= MAX_INGEST_MESSAGES
             if should_flush:
                 self._flush_session(destination, max_messages=MAX_INGEST_MESSAGES)
 
@@ -568,33 +525,21 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             self._retry_pending_session_deletes()
             while True:
                 with self._buffer_lock:
-                    pending = self._buffers.get(session_id, [])
-                    count = min(len(pending), max_messages or MAX_INGEST_MESSAGES)
-                    batch = list(pending[:count])
-                    profile = self._buffer_profiles.get(session_id, self._profile)
-                    buffer_generation = self._buffer_generations.get(session_id, 0)
-                if not batch:
-                    return True
-                with self._cross_process_remote_lock():
-                    self._refresh_delete_state()
-                    key = (self._client.destination_id, profile, session_id)
-                    with self._pending_delete_lock:
-                        generation = self._session_generations.get(key, 0)
-                        delete_pending = key in self._pending_session_deletes
-                    if buffer_generation != generation:
-                        with self._buffer_lock:
-                            if (
-                                self._buffer_generations.get(session_id, 0)
-                                == buffer_generation
-                            ):
-                                self._buffers.pop(session_id, None)
-                                self._buffer_profiles.pop(session_id, None)
-                                self._buffer_generations.pop(session_id, None)
+                    buffer = self._buffers.get(session_id)
+                    if buffer is None:
                         return True
-                    if delete_pending:
+                    batch = buffer.messages[: max_messages or MAX_INGEST_MESSAGES]
+                with self._exclusive_remote():
+                    key = self._session_key(buffer.profile, session_id)
+                    if buffer.generation != self._ledger.generation(key):
+                        with self._buffer_lock:
+                            if self._buffers.get(session_id) is buffer:
+                                del self._buffers[session_id]
+                        return True
+                    if self._ledger.is_pending(key):
                         return False
                     try:
-                        self._client.ingest(profile, batch, session_id)
+                        self._client.ingest(buffer.profile, batch, session_id)
                     except (CloudflareMemoryError, ValueError) as exc:
                         session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
                         logger.warning(
@@ -604,17 +549,17 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
                         )
                         return False
                     with self._buffer_lock:
-                        current = self._buffers.get(session_id, [])
-                        if current[: len(batch)] != batch:
+                        if (
+                            self._buffers.get(session_id) is not buffer
+                            or buffer.messages[: len(batch)] != batch
+                        ):
                             logger.warning(
                                 "Cloudflare Agent Memory buffer changed during flush; retry retained"
                             )
                             return False
-                        del current[: len(batch)]
-                        if not current:
-                            self._buffers.pop(session_id, None)
-                            self._buffer_profiles.pop(session_id, None)
-                            self._buffer_generations.pop(session_id, None)
+                        del buffer.messages[: len(batch)]
+                        if not buffer.messages:
+                            del self._buffers[session_id]
                 if max_messages is not None:
                     return True
 
@@ -635,18 +580,12 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         if kwargs.get("rewound"):
             with self._remote_session_lock:
                 if self._write_enabled and self._client:
-                    with self._cross_process_remote_lock():
-                        self._refresh_delete_state()
-                        key = (
-                            self._client.destination_id,
-                            self._profile,
-                            destination,
+                    with self._exclusive_remote():
+                        self._ledger.record_rewind(
+                            self._session_key(self._profile, destination)
                         )
-                        self._record_rewind(key)
                         with self._buffer_lock:
                             self._buffers.pop(destination, None)
-                            self._buffer_profiles.pop(destination, None)
-                            self._buffer_generations.pop(destination, None)
                         self._delete_session_or_defer_locked(
                             self._profile,
                             destination,
@@ -655,8 +594,6 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
                 else:
                     with self._buffer_lock:
                         self._buffers.pop(destination, None)
-                        self._buffer_profiles.pop(destination, None)
-                        self._buffer_generations.pop(destination, None)
             return
         self._retry_failed_curated_operations()
         self._retry_pending_session_deletes()
@@ -671,140 +608,59 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             destination,
         )
 
+    def _session_key(self, profile: str, session_id: str) -> tuple[str, str, str]:
+        return (self._client.destination_id, profile, session_id)
+
     def _delete_session_or_defer_locked(
         self, profile: str, session_id: str, *, require_pending: bool
     ) -> bool:
-        key = (self._client.destination_id, profile, session_id)
-        if require_pending:
-            with self._pending_delete_lock:
-                if key not in self._pending_session_deletes:
-                    return True
+        key = self._session_key(profile, session_id)
+        if require_pending and not self._ledger.is_pending(key):
+            return True
         try:
             self._client.delete_session(profile, session_id)
         except (CloudflareMemoryError, ValueError) as exc:
+            already_absent = False
             if isinstance(exc, CloudflareMemoryError) and exc.status == 404:
                 try:
-                    self._client.get_namespace()
+                    already_absent = self._client.profile_absent(exc)
                 except CloudflareMemoryError:
                     pass
-                else:
-                    state_saved = self._update_pending_delete(
-                        remove=key,
-                        retain_generation=bool(self._session_generations.get(key)),
-                    )
-                    manifest_saved = self._remove_curated_manifest_session(key)
-                    return state_saved and manifest_saved
-            self._update_pending_delete(add=key)
-            session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
-            logger.warning(
-                "Cloudflare Agent Memory deferred session delete failed for %s: %s",
-                session_hash,
-                exc,
-            )
-            return False
-        state_saved = self._update_pending_delete(
-            remove=key,
-            retain_generation=bool(self._session_generations.get(key)),
-        )
+            if not already_absent:
+                self._ledger.add(key)
+                session_hash = hashlib.sha256(session_id.encode()).hexdigest()[:12]
+                logger.warning(
+                    "Cloudflare Agent Memory deferred session delete failed for %s: %s",
+                    session_hash,
+                    exc,
+                )
+                return False
+        state_saved = self._ledger.remove(key)
         manifest_saved = self._remove_curated_manifest_session(key)
         return state_saved and manifest_saved
-
-    def _record_rewind(self, key: tuple[str, str, str]) -> int:
-        path = Path(self._hermes_home) / PENDING_FILENAME
-        try:
-            with self._pending_delete_lock:
-                with MemoryStore._file_lock(path):
-                    state = self._delete_state_with_unsaved()
-                    generation = state.get(key, (0, False))[0] + 1
-                    state[key] = (generation, True)
-                    _persist_delete_state(path, state)
-                    self._unsaved_delete_state.clear()
-                    self._set_delete_state_cache(state)
-        except OSError as exc:
-            with self._pending_delete_lock:
-                generation = self._session_generations.get(key, 0) + 1
-                self._session_generations[key] = generation
-                self._pending_session_deletes.add(key)
-                self._unsaved_delete_state[key] = (generation, True)
-            logger.warning(
-                "Cloudflare Agent Memory could not persist rewind generation: %s",
-                exc.__class__.__name__,
-            )
-        return generation
-
-    def _update_pending_delete(
-        self,
-        *,
-        add: tuple[str, str, str] | None = None,
-        remove: tuple[str, str, str] | None = None,
-        retain_generation: bool = False,
-    ) -> bool:
-        path = Path(self._hermes_home) / PENDING_FILENAME
-        try:
-            with self._pending_delete_lock:
-                with MemoryStore._file_lock(path):
-                    state = self._delete_state_with_unsaved()
-                    if add:
-                        generation = state.get(
-                            add, (self._session_generations.get(add, 0), False)
-                        )[0]
-                        state[add] = (generation, True)
-                    if remove:
-                        generation = state.get(
-                            remove,
-                            (self._session_generations.get(remove, 0), False),
-                        )[0]
-                        if retain_generation and generation:
-                            state[remove] = (generation, False)
-                        else:
-                            state.pop(remove, None)
-                    _persist_delete_state(path, state)
-                    self._unsaved_delete_state.clear()
-                    self._set_delete_state_cache(state)
-            return True
-        except OSError as exc:
-            with self._pending_delete_lock:
-                if add:
-                    self._pending_session_deletes.add(add)
-                    self._unsaved_delete_state[add] = (
-                        self._session_generations.get(add, 0), True
-                    )
-            logger.warning(
-                "Cloudflare Agent Memory could not persist pending deletes: %s",
-                exc.__class__.__name__,
-            )
-            return False
 
     def _retry_pending_session_deletes(self) -> None:
         if not self._client or not self._write_enabled:
             return
-        destination_id = self._client.destination_id
-        with self._cross_process_remote_lock():
-            self._refresh_delete_state()
-        with self._pending_delete_lock:
+        with self._exclusive_remote():
             pending = [
-                item
-                for item in self._pending_session_deletes
-                if item[0] == destination_id
+                key
+                for key in self._ledger.pending()
+                if key[0] == self._client.destination_id
             ]
-        for _destination_id, profile, session_id in pending:
-            with self._remote_session_lock, self._cross_process_remote_lock():
-                self._refresh_delete_state()
-                key = (_destination_id, profile, session_id)
-                if key not in self._pending_session_deletes:
+        for key in pending:
+            _destination_id, profile, session_id = key
+            with self._exclusive_remote():
+                if not self._ledger.is_pending(key):
                     continue
                 if profile == self._curated_profile and session_id.startswith("hermes-memory-"):
                     try:
-                        current = self._read_curated_entries()
+                        in_source = self._curated_source_has_session(session_id)
                     except ValueError:
                         logger.warning("Cloudflare curated-memory source is unreadable; delete deferred")
                         continue
-                    if any(
-                        curated_session_id(target, content) == session_id
-                        for target, entries in current.items()
-                        for content in entries
-                    ):
-                        self._update_pending_delete(remove=key)
+                    if in_source:
+                        self._ledger.remove(key)
                         continue
                 self._delete_session_or_defer_locked(
                     profile, session_id, require_pending=True
@@ -875,89 +731,94 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             finally:
                 self._write_queue.task_done()
 
+    def _curated_source_has_session(self, session_id: str) -> bool:
+        return any(
+            curated_session_id(target, content) == session_id
+            for target, entries in self._read_curated_entries().items()
+            for content in entries
+        )
+
     def _reconcile_curated_entry(
         self, profile: str, target: str, content: str
     ) -> bool:
         session_id = curated_session_id(target, content)
-        with self._remote_session_lock:
-            with self._cross_process_remote_lock():
-                current = self._read_curated_entries()
-                self._refresh_delete_state()
-                key = (self._client.destination_id, profile, session_id)
-                if content not in current[target]:
-                    return self._delete_session_or_defer_locked(
-                        profile, session_id, require_pending=False
-                    )
-                with self._pending_delete_lock:
-                    delete_pending = key in self._pending_session_deletes
-                if delete_pending:
-                    if not self._update_pending_delete(remove=key):
-                        raise CloudflareMemoryError(
-                            "curated deletion cancellation could not be persisted"
-                        )
-                return self._remember_curated(profile, target, content)
-
-    def _remember_curated(self, profile: str, target: str, content: str) -> bool:
-        findings = scan_for_threats(content, scope="strict")
-        if findings:
-            logger.warning(
-                "Curated memory %s blocked by strict threat scan",
-                hashlib.sha256(content.encode()).hexdigest()[:12],
-            )
-            return False
-        redacted = redact_sensitive_text(content, force=True).strip()
-        if not redacted:
-            return False
-        session_id = curated_session_id(target, content)
-        if self._session_has_memories(profile, session_id):
-            self._record_curated_manifest(profile, target, content, session_id)
+        with self._exclusive_remote():
+            if not self._curated_source_has_session(session_id):
+                return self._delete_session_or_defer_locked(
+                    profile, session_id, require_pending=False
+                )
+            self._cancel_pending_delete(profile, session_id)
+            try:
+                text = durable_text(content)
+            except DurableTextRejected as exc:
+                logger.warning(
+                    "Curated memory %s rejected: %s",
+                    hashlib.sha256(content.encode()).hexdigest()[:12],
+                    exc.reason,
+                )
+                return False
+            try:
+                self._store_curated_locked(
+                    profile, target, session_id, curated_source_hash(target, content), text
+                )
+            except OSError as exc:
+                raise CloudflareMemoryError(
+                    f"could not persist curated mirror state: {exc.__class__.__name__}"
+                ) from None
             return True
-        self._client.remember(
-            profile,
-            redacted,
-            session_id,
-        )
-        self._record_curated_manifest(profile, target, content, session_id)
-        return True
 
-    def _record_curated_manifest(
-        self, profile: str, target: str, content: str, session_id: str
-    ) -> None:
-        entry = (
-            self._client.destination_id,
-            profile,
-            target,
-            curated_source_hash(target, content),
-            session_id,
+    def _cancel_pending_delete(self, profile: str, session_id: str) -> None:
+        key = self._session_key(profile, session_id)
+        if self._ledger.is_pending(key) and not self._ledger.remove(key):
+            raise CloudflareMemoryError("curated deletion cancellation could not be persisted")
+
+    def _store_curated_locked(
+        self, profile: str, target: str, session_id: str, source_hash: str, text: str
+    ) -> bool:
+        exists = self._session_has_memories(profile, session_id)
+        if not exists:
+            self._client.remember(profile, text, session_id)
+        _update_curated_manifest(
+            self._hermes_home,
+            add=(self._client.destination_id, profile, target, source_hash, session_id),
         )
-        try:
-            _update_curated_manifest(self._hermes_home, add=entry)
-        except OSError as exc:
-            raise CloudflareMemoryError(
-                f"could not persist curated mirror state: {exc.__class__.__name__}"
-            ) from None
+        return not exists
+
+    def store_curated_session(
+        self, profile: str, target: str, session_id: str, source_hash: str, text: str
+    ) -> bool:
+        """Remember one prepared curated entry and record it. False: it was already stored."""
+        with self._exclusive_remote():
+            self._cancel_pending_delete(profile, session_id)
+            return self._store_curated_locked(profile, target, session_id, source_hash, text)
+
+    def delete_stale_curated_session(self, profile: str, session_id: str) -> bool:
+        """Delete a curated session that left the local source. False: the source still has it."""
+        with self._exclusive_remote():
+            if self._curated_source_has_session(session_id):
+                return False
+            if not self._delete_session_or_defer_locked(
+                profile, session_id, require_pending=False
+            ):
+                raise CloudflareMemoryError("curated session deletion could not be completed")
+            return True
+
+    def ingest_migrated_session(
+        self, profile: str, session_id: str, messages: list[dict]
+    ) -> None:
+        """Ingest one migrated batch after the session's pending rewind delete completes."""
+        with self._exclusive_remote():
+            if not self._delete_session_or_defer_locked(
+                profile, session_id, require_pending=True
+            ):
+                raise CloudflareMemoryError("pending rewind deletion could not be completed")
+            self._client.ingest(profile, messages, session_id)
 
     def _session_has_memories(self, profile: str, session_id: str) -> bool:
-        cursor = ""
-        seen_cursors = set()
-        while True:
-            try:
-                page = self._client.list_memories(
-                    profile, session_id=session_id, cursor=cursor
-                )
-            except CloudflareMemoryError as exc:
-                if exc.status != 404:
-                    raise
-                self._client.get_namespace()
-                return False
-            if page.get("result"):
-                return True
-            cursor = str((page.get("result_info") or {}).get("cursor") or "")
-            if not cursor:
-                return False
-            if cursor in seen_cursors:
-                raise CloudflareMemoryError("memory list returned a repeated cursor")
-            seen_cursors.add(cursor)
+        memories = self._client.iter_memories(
+            profile, session_id=session_id, missing_ok=True
+        )
+        return any(True for _ in memories)
 
     def _retry_failed_curated_operations(self) -> None:
         with self._failed_curated_lock:
@@ -1013,16 +874,14 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             raise ValueError("writes are disabled outside the primary agent context")
 
     def _tool_recall(self, args: dict[str, Any]) -> dict:
-        query = sanitize_context(str(args.get("query") or ""))
-        query = redact_sensitive_text(query, force=True).strip()
+        query = conversation_text(args.get("query"))
         if not query:
             raise ValueError("query is required")
         try:
             result = self._client.recall(self._profile, query)
         except CloudflareMemoryError as exc:
-            if exc.status != 404:
+            if not self._client.profile_absent(exc):
                 raise
-            self._client.get_namespace()
             return {"answer": "", "count": 0, "candidates": []}
         answer = str(result.get("answer") or "")
         candidates = []
@@ -1063,12 +922,9 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         content = str(args.get("content") or "").strip()
         if not content:
             raise ValueError("content is required")
-        if scan_for_threats(content, scope="strict"):
-            raise ValueError("content blocked by strict threat scan")
-        content = redact_sensitive_text(content, force=True).strip()
-        if not content:
-            raise ValueError("content is empty after redaction")
-        result = self._client.remember(self._profile, content, self._session_id)
+        result = self._client.remember(
+            self._profile, durable_text(content), self._session_id
+        )
         return {key: result[key] for key in ("id", "type", "summary") if key in result}
 
     def _tool_forget(self, args: dict[str, Any]) -> dict:
@@ -1088,44 +944,39 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         try:
             summary = self._client.summary(self._profile)
         except CloudflareMemoryError as exc:
-            if exc.status != 404:
+            if not self._client.profile_absent(exc):
                 raise
-            self._client.get_namespace()
             return {"summary": ""}
         return {"summary": f"## Runtime identity memory\n{summary}" if summary else ""}
 
     def _current_profile_delete_pending(self) -> bool:
         if not self._client:
             return False
-        with self._pending_delete_lock:
-            return any(
-                destination_id == self._client.destination_id
-                and profile == self._profile
-                for destination_id, profile, _session_id in self._pending_session_deletes
-            )
+        return any(
+            destination_id == self._client.destination_id and profile == self._profile
+            for destination_id, profile, _session_id in self._ledger.pending()
+        )
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
         if not self._client:
             return tool_error("Cloudflare Agent Memory is not configured.")
-        with self._remote_session_lock:
-            with self._cross_process_remote_lock():
-                self._refresh_delete_state()
-                if self._current_profile_delete_pending():
-                    return tool_error(
-                        "Cloudflare Agent Memory is unavailable while a pending rewind deletion is retried."
-                    )
-                try:
-                    if tool_name == "cloudflare_memory_recall":
-                        return json.dumps(self._tool_recall(args))
-                    if tool_name == "cloudflare_memory_remember":
-                        return json.dumps(self._tool_remember(args))
-                    if tool_name == "cloudflare_memory_forget":
-                        return json.dumps(self._tool_forget(args))
-                    if tool_name == "cloudflare_memory_summary":
-                        return json.dumps(self._tool_summary())
-                    return tool_error(f"Unknown tool: {tool_name}")
-                except (CloudflareMemoryError, ValueError) as exc:
-                    return tool_error(f"Cloudflare Agent Memory failed: {exc}")
+        with self._exclusive_remote():
+            if self._current_profile_delete_pending():
+                return tool_error(
+                    "Cloudflare Agent Memory is unavailable while a pending rewind deletion is retried."
+                )
+            try:
+                if tool_name == "cloudflare_memory_recall":
+                    return json.dumps(self._tool_recall(args))
+                if tool_name == "cloudflare_memory_remember":
+                    return json.dumps(self._tool_remember(args))
+                if tool_name == "cloudflare_memory_forget":
+                    return json.dumps(self._tool_forget(args))
+                if tool_name == "cloudflare_memory_summary":
+                    return json.dumps(self._tool_summary())
+                return tool_error(f"Unknown tool: {tool_name}")
+            except (CloudflareMemoryError, ValueError) as exc:
+                return tool_error(f"Cloudflare Agent Memory failed: {exc}")
 
     def shutdown(self) -> None:
         deadline = time.monotonic() + self._shutdown_timeout
