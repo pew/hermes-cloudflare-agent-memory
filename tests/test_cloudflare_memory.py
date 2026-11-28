@@ -52,6 +52,7 @@ class _ApiServer:
         self.requests: list[dict] = []
         self.responses: list[tuple[int, object, str]] = []
         self.route_responses: dict[str, tuple[int, object, str]] = {}
+        self.delay = 0.0
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -99,6 +100,7 @@ class _ApiServer:
                     }
                     content_type = "application/json"
                 encoded = body if isinstance(body, bytes) else json.dumps(body).encode()
+                time.sleep(owner.delay)
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(encoded)))
@@ -865,9 +867,145 @@ class ProviderContractTests(unittest.TestCase):
         self.assertIn("error", result)
         self.assertIn("10001", result["error"])
 
-    def test_prefetch_is_empty_and_does_not_call_http(self) -> None:
-        self.assertEqual("", self.provider.prefetch("editor"))
-        self.assertEqual([], self.server.requests)
+    def _queue_recall(self, answer: str, memory_id: str) -> None:
+        self.server.queue(
+            200,
+            {
+                "success": True,
+                "result": {
+                    "answer": answer,
+                    "count": 1,
+                    "candidates": [{"id": memory_id, "summary": answer, "score": 0.9}],
+                },
+                "errors": [],
+                "messages": [],
+            },
+        )
+
+    def _wait_for_requests(self, count: int) -> None:
+        deadline = time.monotonic() + 5
+        while len(self.server.requests) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_queued_prefetch_is_served_on_next_turn(self) -> None:
+        self._queue_recall("You use Neovim", "mem-1")
+
+        self.provider.queue_prefetch("which editor do I use", session_id="session-one")
+        context = self.provider.prefetch("next message", session_id="session-one")
+
+        self.assertIn("You use Neovim", context)
+        self.assertIn("mem-1", context)
+        self.assertEqual(1, self.provider.recall_status().count)
+        self.assertEqual(
+            ["which editor do I use"],
+            [r["body"]["query"] for r in self.server.requests],
+        )
+
+    def test_first_turn_prefetch_recalls_current_message(self) -> None:
+        self._queue_recall("You deploy with Wrangler", "mem-2")
+
+        context = self.provider.prefetch("how do I deploy", session_id="session-one")
+
+        self.assertIn("You deploy with Wrangler", context)
+        self.assertEqual("how do I deploy", self.server.requests[0]["body"]["query"])
+
+    def test_prefetch_is_scoped_to_its_session(self) -> None:
+        self._queue_recall("Session A context", "mem-a")
+        self._queue_recall("Session B context", "mem-b")
+
+        self.provider.queue_prefetch("topic a", session_id="session-a")
+        self._wait_for_requests(1)
+        context_b = self.provider.prefetch("topic b", session_id="session-b")
+        context_a = self.provider.prefetch("next a", session_id="session-a")
+
+        self.assertIn("Session B context", context_b)
+        self.assertNotIn("Session A", context_b)
+        self.assertIn("Session A context", context_a)
+
+    def test_slow_prefetch_does_not_block_and_serves_next_turn(self) -> None:
+        self._queue_recall("Slow recall", "mem-3")
+        self.server.delay = 0.5
+
+        with patch.object(self.plugin, "PREFETCH_WAIT_SECONDS", 0.05):
+            started = time.monotonic()
+            first = self.provider.prefetch("first message", session_id="session-one")
+            elapsed = time.monotonic() - started
+            self.assertTrue(self.provider._prefetch_jobs["session-one"].done.wait(5))
+            # Hermes queues the same message after the turn; the finished recall must survive.
+            self.provider.queue_prefetch("first message", session_id="session-one")
+            second = self.provider.prefetch("second message", session_id="session-one")
+
+        self.assertEqual("", first)
+        self.assertLess(elapsed, 0.4)
+        self.assertIn("Slow recall", second)
+        self.assertEqual(1, len(self.server.requests))
+
+    def test_failed_prefetch_is_non_fatal_and_reports_no_recall(self) -> None:
+        self.server.queue(
+            500,
+            {
+                "success": False,
+                "result": None,
+                "errors": [{"code": 10001, "message": "temporary failure"}],
+                "messages": [],
+            },
+        )
+
+        self.assertEqual("", self.provider.prefetch("editor", session_id="session-one"))
+        self.assertIsNone(self.provider.recall_status())
+
+    def test_prefetched_memory_id_can_be_forgotten(self) -> None:
+        self._queue_recall("You use Neovim", "mem-1")
+        self.provider.prefetch("editor", session_id="session-one")
+
+        result = json.loads(
+            self.provider.handle_tool_call("cloudflare_memory_forget", {"memory_id": "mem-1"})
+        )
+
+        self.assertEqual({"forgotten": True, "id": "mem-1"}, result)
+        self.assertEqual("DELETE", self.server.requests[-1]["method"])
+
+    def _finish_queued_prefetch(self, query: str) -> None:
+        self.provider.queue_prefetch(query, session_id="session-one")
+        self.assertTrue(self.provider._prefetch_jobs["session-one"].done.wait(5))
+
+    def test_cached_prefetch_is_withheld_while_rewind_delete_is_pending(self) -> None:
+        self._queue_recall("Undone content", "mem-x")
+        self._finish_queued_prefetch("undone topic")
+        # Another Hermes process records the pending delete in the shared ledger file.
+        self.plugin.SessionDeleteLedger(self.home).add(
+            (self.provider._client.destination_id, self.provider._profile, "session-one")
+        )
+
+        self.assertEqual("", self.provider.prefetch("next", session_id="session-one"))
+
+    def test_forget_drops_cached_prefetch(self) -> None:
+        self._queue_recall("You use Neovim", "mem-1")
+        self.provider.handle_tool_call("cloudflare_memory_recall", {"query": "editor"})
+        self._queue_recall("You use Neovim", "mem-1")
+        self._finish_queued_prefetch("editor")
+
+        self.provider.handle_tool_call("cloudflare_memory_forget", {"memory_id": "mem-1"})
+        context = self.provider.prefetch("next", session_id="session-one")
+
+        self.assertNotIn("Neovim", context)
+
+    def test_session_switch_drops_in_flight_prefetch_and_its_ids(self) -> None:
+        self._queue_recall("Old session context", "mem-old")
+        self.server.delay = 0.3
+        self.provider.queue_prefetch("old topic", session_id="session-one")
+        self._wait_for_requests(1)
+
+        self.provider.on_session_switch("session-two")
+        time.sleep(0.6)
+        self.server.delay = 0.0
+        forgotten = json.loads(
+            self.provider.handle_tool_call("cloudflare_memory_forget", {"memory_id": "mem-old"})
+        )
+        context = self.provider.prefetch("next", session_id="session-one")
+
+        self.assertIn("exact ID returned by recall", forgotten["error"])
+        self.assertNotIn("Old session", context)
 
     def test_current_hermes_discovers_and_routes_provider(self) -> None:
         plugin_dir = self.home / "plugins" / "cloudflare-agent-memory"
@@ -1338,6 +1476,7 @@ class ProviderLifecycleTests(unittest.TestCase):
 
         self.assertIn("error", result)
         self.assertIn("pending rewind deletion", result["error"])
+        self.assertEqual("", self.provider.prefetch("undone content", session_id="session-one"))
         self.assertEqual(request_count, len(self.server.requests))
 
     def test_profile_reads_are_blocked_by_pending_delete_from_older_session(self) -> None:

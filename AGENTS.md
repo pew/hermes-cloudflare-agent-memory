@@ -20,7 +20,7 @@ This repository is a standalone Hermes memory-provider plugin. Keep it installab
 
 - `client.py`: HTTP transport, V4 envelope handling, limits, encoding, memory listing across pages, and the absent-profile rule.
 - `ledger.py`: content-free pending session deletes and rewind generations, shared across processes through one file.
-- `__init__.py`: provider lifecycle, identity, tools, outbound text preparation, checkpoint buffers, remote session changes for the curated mirror and migration, and legacy curated-memory mirror compatibility.
+- `__init__.py`: provider lifecycle, identity, tools, per-session background recall prefetch, outbound text preparation, checkpoint buffers, remote session changes for the curated mirror and migration, and legacy curated-memory mirror compatibility.
 - `migration.py`: pure planning and audit reporting; apply changes remote state only through the provider.
 - `cli.py`: lightweight active-provider `status`, `migrate`, and `export` registration. It must remain importable before Hermes loads the provider package.
 - `tests/test_cloudflare_memory.py`: standard-library HTTP double and all contract tests.

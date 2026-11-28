@@ -55,6 +55,8 @@ This removes Hermes' built-in `memory` tool, including its local character
 limits. Cloudflare tools then own all model-visible durable memory operations.
 Start a new Hermes session after setup or update so the tool surface reloads.
 
+Hermes also recalls memory automatically before each non-trivial user message and shows the result as a `🧠 Cloudflare Agent Memory` indicator. After each completed, non-trivial turn, the plugin recalls in the background with that turn's redacted user message. The next message receives the result without delay. When no recall is queued (the first message of a session, a resumed session, or after a skipped turn), the plugin recalls with the current message and waits up to 6 seconds. A recall that finishes after that wait serves the next message, unless a newer message replaces it. Cached recalls are per session. They are cleared after a forget or session switch and withheld while a rewind deletion is pending. Memory IDs in injected recalls can be forgotten like tool recall IDs.
+
 Conversation text is buffered and ingested only at 500-message boundaries, session end, context compression, session switch, or shutdown. Cloudflare failures do not fail an ordinary Hermes turn; unsent checkpoint data stays buffered for a later retry while the process remains alive.
 
 Hermes `/undo` clears unsent buffered turns and deletes the exact remote session so undone content is not retained. This also removes earlier Cloudflare extraction from that session; local Hermes history remains the source for any deliberate re-migration.

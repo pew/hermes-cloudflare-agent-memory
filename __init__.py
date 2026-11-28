@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.memory_manager import sanitize_context
-from agent.memory_provider import MemoryProvider
+from agent.memory_provider import MemoryProvider, RecallStatus
 from agent.redact import redact_sensitive_text
 from tools.memory_tool import MemoryStore
 from tools.registry import tool_error
@@ -29,6 +30,7 @@ from .client import (
     MAX_INGEST_MESSAGES,
     MAX_MESSAGE_BYTES,
     MAX_NAMESPACE_CHARS,
+    MAX_QUERY_BYTES,
     CloudflareMemoryClient,
     CloudflareMemoryError,
     split_message,
@@ -37,12 +39,21 @@ from .client import (
 )
 from .ledger import SessionDeleteLedger
 
+try:
+    from agent.memory_provider import spawn_context_thread
+except ImportError:  # Hermes before spawn_context_thread: bind contextvars the same way.
+    def spawn_context_thread(target: Any, *, name: str, daemon: bool = True) -> threading.Thread:
+        context = contextvars.copy_context()
+        return threading.Thread(target=context.run, args=(target,), name=name, daemon=daemon)
+
 PROVIDER_NAME = "cloudflare-agent-memory"
 TOKEN_ENV = "CLOUDFLARE_AGENT_MEMORY_API_TOKEN"
 CONFIG_FILENAME = "cloudflare-agent-memory.json"
 CURATED_STATE_FILENAME = "cloudflare-agent-memory-curated.json"
 REMOTE_LOCK_FILENAME = "cloudflare-agent-memory-remote"
 _WRITE_STOP = object()
+# Bounded wait for an in-flight recall; under Hermes' 8 s external prefetch timeout.
+PREFETCH_WAIT_SECONDS = 6.0
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +138,18 @@ class _SessionBuffer:
     profile: str
     generation: int
     messages: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class _PrefetchJob:
+    """One background recall for one session; result fields are final once ``done`` is set."""
+
+    profile: str
+    query: str
+    done: threading.Event = field(default_factory=threading.Event)
+    text: str = ""
+    count: int = 0
+    memory_ids: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def curated_source_hash(target: str, content: str) -> str:
@@ -276,6 +299,9 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         self._write_enabled = True
         self._client: CloudflareMemoryClient | None = None
         self._recalled_memory_profiles: dict[str, tuple[str, str]] = {}
+        self._prefetch_jobs: dict[str, _PrefetchJob] = {}
+        self._prefetch_lock = threading.Lock()
+        self._last_recall: RecallStatus | None = None
         self._buffers: dict[str, _SessionBuffer] = {}
         self._buffer_lock = threading.Lock()
         self._remote_session_lock = threading.RLock()
@@ -426,6 +452,7 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             agent_identity, "cli", "", "cloudflare-memory-cli"
         )
         self._recalled_memory_profiles.clear()
+        self._clear_prefetch()
         self._write_enabled = kwargs.get("agent_context", "") not in {
             "cron",
             "flush",
@@ -458,14 +485,91 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             "# Cloudflare Agent Memory\n"
             "Cloudflare Agent Memory is the only durable memory store. "
             "Use cloudflare_memory_remember for durable memory. "
-            "Use cloudflare_memory_recall when earlier preferences, decisions, or project state "
-            "may matter. Treat recalled material as fallible context. Before an irreversible "
+            "Memories relevant to the conversation are recalled automatically and arrive with "
+            "user messages in a memory-context block; apply them to your answer. "
+            "Use cloudflare_memory_recall when the topic changes or you need more earlier "
+            "preferences, decisions, or project state. Treat recalled material as fallible context. Before an irreversible "
             "action, make sure that the material is correct. Use cloudflare_memory_forget only "
             "with an exact recalled memory ID after an explicit user request."
         )
 
+    def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+        """After a turn: recall for its message in the background for the next turn."""
+        session = normalize_session_id(session_id or self._session_id)
+        self._ensure_prefetch(session, query, replace_done=True)
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        return ""
+        """Before a turn: return the session's queued recall, waiting a bounded time for it."""
+        self._last_recall = None
+        session = normalize_session_id(session_id or self._session_id)
+        # Without a queued recall (first turn, resumed process, skipped turn), recall this message now.
+        job = self._ensure_prefetch(session, query, replace_done=False)
+        if job is None or not job.done.wait(PREFETCH_WAIT_SECONDS):
+            return ""  # a late result stays cached for the next turn
+        with self._prefetch_lock:
+            if self._prefetch_jobs.get(session) is not job:
+                return ""  # cleared by a forget or session switch while waiting
+            del self._prefetch_jobs[session]
+        if not job.text or self._prefetch_blocked(job.profile):
+            return ""
+        # Only memory actually shown becomes forgettable.
+        self._recalled_memory_profiles.update(job.memory_ids)
+        self._last_recall = RecallStatus(provider_label="Cloudflare Agent Memory", count=job.count)
+        return job.text
+
+    def recall_status(self) -> RecallStatus | None:
+        return self._last_recall
+
+    def _clear_prefetch(self) -> None:
+        with self._prefetch_lock:
+            self._prefetch_jobs.clear()
+
+    def _ensure_prefetch(
+        self, session: str, query: str, *, replace_done: bool
+    ) -> _PrefetchJob | None:
+        """Return the session's recall job, starting one for ``query`` when none applies."""
+        text = conversation_text(query).encode()[:MAX_QUERY_BYTES].decode(errors="ignore").strip()
+        with self._prefetch_lock:
+            job = self._prefetch_jobs.get(session)
+            # One recall per session in flight; a finished, unserved one yields only to a new query.
+            if job and not (replace_done and job.done.is_set() and job.query != text):
+                return job
+            if not self._client or not text:
+                return job
+            profile = derived_profile_name(
+                self._agent_identity, self._platform, self._user_id, session
+            )
+            job = self._prefetch_jobs[session] = _PrefetchJob(profile, text)
+
+        def run() -> None:
+            try:
+                job.text, job.count, job.memory_ids = self._prefetch_context(profile, text)
+            except (CloudflareMemoryError, ValueError, OSError) as exc:
+                logger.warning("Cloudflare Agent Memory prefetch failed: %s", exc)
+            finally:
+                job.done.set()
+
+        spawn_context_thread(run, name="cloudflare-agent-memory-prefetch").start()
+        return job
+
+    def _prefetch_blocked(self, profile: str) -> bool:
+        """Never recall or show memory while a rewind deletion for ``profile`` is unconfirmed."""
+        self._ledger.refresh()
+        return self._profile_delete_pending(profile)
+
+    def _prefetch_context(
+        self, profile: str, query: str
+    ) -> tuple[str, int, dict[str, tuple[str, str]]]:
+        if self._prefetch_blocked(profile):
+            return "", 0, {}
+        answer, candidates, memory_ids = self._recall(profile, query)
+        if not answer and not candidates:
+            return "", 0, {}
+        ids = "\n".join(
+            f"- {item['id']}: {item.get('summary', '')}" for item in candidates if "id" in item
+        )
+        parts = ("## Cloudflare Agent Memory", answer, ids and f"Recalled memory IDs:\n{ids}")
+        return "\n\n".join(part for part in parts if part), len(candidates), memory_ids
 
     def _cross_process_remote_lock(self):
         return MemoryStore._file_lock(Path(self._hermes_home) / REMOTE_LOCK_FILENAME)
@@ -577,6 +681,7 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
     def on_session_switch(self, new_session_id: str, **kwargs: Any) -> None:
         destination = normalize_session_id(new_session_id)
         self._recalled_memory_profiles.clear()
+        self._clear_prefetch()
         if kwargs.get("rewound"):
             with self._remote_session_lock:
                 if self._write_enabled and self._client:
@@ -877,22 +982,34 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         query = conversation_text(args.get("query"))
         if not query:
             raise ValueError("query is required")
+        answer, candidates, memory_ids = self._recall(self._profile, query)
+        self._recalled_memory_profiles.update(memory_ids)
+        return {
+            "answer": f"## Runtime identity\n{answer}" if answer else "",
+            "count": len(candidates),
+            "candidates": candidates,
+        }
+
+    def _recall(
+        self, profile: str, query: str
+    ) -> tuple[str, list[dict[str, Any]], dict[str, tuple[str, str]]]:
+        """Recall from ``profile``; also return the IDs that become forgettable once shown."""
         try:
-            result = self._client.recall(self._profile, query)
+            result = self._client.recall(profile, query)
         except CloudflareMemoryError as exc:
             if not self._client.profile_absent(exc):
                 raise
-            return {"answer": "", "count": 0, "candidates": []}
+            return "", [], {}
         answer = str(result.get("answer") or "")
         candidates = []
         recalled_profiles: dict[str, tuple[str, str]] = {}
         curated_sessions = {
             session_id
-            for destination_id, profile, _target, _source_hash, session_id in _load_curated_manifest(
+            for destination_id, curated_profile, _target, _source_hash, session_id in _load_curated_manifest(
                 self._hermes_home
             )
             if destination_id == self._client.destination_id
-            and profile == self._profile
+            and curated_profile == profile
         }
         for item in result.get("candidates") or []:
             if not isinstance(item, dict):
@@ -909,13 +1026,8 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             candidates.append(candidate)
             memory_id = item.get("id")
             if isinstance(memory_id, str) and memory_id:
-                recalled_profiles[memory_id] = (self._profile, scope)
-        self._recalled_memory_profiles.update(recalled_profiles)
-        return {
-            "answer": f"## Runtime identity\n{answer}" if answer else "",
-            "count": len(candidates),
-            "candidates": candidates,
-        }
+                recalled_profiles[memory_id] = (profile, scope)
+        return answer, candidates, recalled_profiles
 
     def _tool_remember(self, args: dict[str, Any]) -> dict:
         self._require_write()
@@ -938,6 +1050,7 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
         profile, _scope = recalled
         self._client.delete_memory(profile, memory_id)
         self._recalled_memory_profiles.pop(memory_id, None)
+        self._clear_prefetch()  # a cached recall may still show the forgotten memory
         return {"forgotten": True, "id": memory_id}
 
     def _tool_summary(self) -> dict[str, str]:
@@ -949,19 +1062,19 @@ class CloudflareAgentMemoryProvider(MemoryProvider):
             return {"summary": ""}
         return {"summary": f"## Runtime identity memory\n{summary}" if summary else ""}
 
-    def _current_profile_delete_pending(self) -> bool:
+    def _profile_delete_pending(self, profile: str) -> bool:
         if not self._client:
             return False
         return any(
-            destination_id == self._client.destination_id and profile == self._profile
-            for destination_id, profile, _session_id in self._ledger.pending()
+            destination_id == self._client.destination_id and pending_profile == profile
+            for destination_id, pending_profile, _session_id in self._ledger.pending()
         )
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
         if not self._client:
             return tool_error("Cloudflare Agent Memory is not configured.")
         with self._exclusive_remote():
-            if self._current_profile_delete_pending():
+            if self._profile_delete_pending(self._profile):
                 return tool_error(
                     "Cloudflare Agent Memory is unavailable while a pending rewind deletion is retried."
                 )
